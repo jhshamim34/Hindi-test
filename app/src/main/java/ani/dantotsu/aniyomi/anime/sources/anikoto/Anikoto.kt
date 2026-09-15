@@ -36,6 +36,8 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration.Companion.hours
 
@@ -590,6 +592,7 @@ class Anikoto(
         }
 
         val dataId = DATA_ID_REGEX.find(pageBody)?.groupValues?.get(1)
+            ?: EMBED_PATH_ID_REGEX.find(embedUrl)?.groupValues?.get(1)
         if (dataId != null) {
             return fetchSourcesFromApi(dataId, host, embedUrl, server)
         }
@@ -658,6 +661,7 @@ class Anikoto(
         val vidHeaders = headers.newBuilder()
             .set("Referer", "https://$host/")
             .set("Origin", "https://$host")
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .build()
 
         return extractFromHls(m3u8, "$displayName$typeSuffix", subtitles, "https://$host/", vidHeaders)
@@ -670,16 +674,16 @@ class Anikoto(
         streamType: String,
     ): Pair<String, List<Track>> {
         return try {
-            client.newCall(GET("https://$host/stream/getSources?id=$dataId&id=$dataId", apiHeaders))
+            client.newCall(GET("https://$host/stream/getSources?id=$dataId", apiHeaders))
                 .awaitSuccess().use { response ->
                     if (!response.isSuccessful) throw Exception("getSources failed: HTTP ${response.code}")
                     parseM3u8FromSources(response.body.string())
                 }
         } catch (_: Exception) {
             val newUrl = if (streamType.isNotEmpty()) {
-                "https://$host/stream/getSourcesNew?id=$dataId&id=$dataId&type=$streamType&type=$streamType"
+                "https://$host/stream/getSourcesNew?id=$dataId&type=$streamType"
             } else {
-                "https://$host/stream/getSourcesNew?id=$dataId&id=$dataId"
+                "https://$host/stream/getSourcesNew?id=$dataId"
             }
 
             val response = client.newCall(GET(newUrl, apiHeaders)).awaitSuccess()
@@ -696,22 +700,73 @@ class Anikoto(
     }
 
     private fun extractM3u8Url(obj: JSONObject): String {
+        val enc = obj.optString("enc")
+        if (enc.isNotEmpty()) {
+            val decryptedUrl = decryptEncryptedSource(enc)
+            if (decryptedUrl.isNotEmpty()) {
+                return signCdnToken(decryptedUrl)
+            }
+        }
+
         val sources = obj.opt("sources")
-        if (sources is String && sources.startsWith("http")) return sources
+        if (sources is String && sources.startsWith("http")) return signCdnToken(sources)
         if (sources is JSONObject) {
-            sources.optString("file").takeIf { it.isNotEmpty() }?.let { return it }
+            sources.optString("file").takeIf { it.isNotEmpty() }?.let { return signCdnToken(it) }
         }
         if (sources is JSONArray) {
             for (i in 0 until sources.length()) {
                 val item = sources.get(i)
                 if (item is JSONObject) {
                     val f = item.optString("file")
-                    if (f.isNotEmpty()) return f
+                    if (f.isNotEmpty()) return signCdnToken(f)
                 }
-                if (item is String && item.startsWith("http")) return item
+                if (item is String && item.startsWith("http")) return signCdnToken(item)
             }
         }
         throw Exception("No valid m3u8 found in sources")
+    }
+
+    private fun decryptEncryptedSource(enc: String): String {
+        return try {
+            val keyBytes = ByteArray(32)
+            val rawKey = MEGAPLAY_AES_KEY.toByteArray(Charsets.UTF_8)
+            System.arraycopy(rawKey, 0, keyBytes, 0, minOf(32, rawKey.size))
+            val secretKey = SecretKeySpec(keyBytes, "AES")
+            val iv = IvParameterSpec(MEGAPLAY_AES_IV.toByteArray(Charsets.UTF_8))
+
+            val decoded = Base64.decode(enc, Base64.URL_SAFE or Base64.DEFAULT)
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, iv)
+            val decryptedBytes = cipher.doFinal(decoded)
+            val decryptedJson = String(decryptedBytes, Charsets.UTF_8)
+            val json = JSONObject(decryptedJson)
+            json.optString("file")
+        } catch (e: Exception) {
+            Log.e("Anikoto", "Failed to decrypt video source: ${e.message}")
+            ""
+        }
+    }
+
+    private fun signCdnToken(url: String): String {
+        if (url.isEmpty() || url.contains("token=")) return url
+        val match = CDN_PATH_REGEX.find(url) ?: return url
+        return try {
+            val pathKey = "${match.groupValues[1].lowercase()}/${match.groupValues[2].lowercase()}"
+            val expiry = (System.currentTimeMillis() / 1000) + 3600
+            val payload = "$expiry|$pathKey"
+            val hmac = Mac.getInstance("HmacSHA256")
+            val keySpec = SecretKeySpec(MEGAPLAY_CDN_KEY.toByteArray(Charsets.UTF_8), "HmacSHA256")
+            hmac.init(keySpec)
+            val signature = hmac.doFinal(payload.toByteArray(Charsets.UTF_8))
+            val payloadB64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING).trimEnd('=')
+            val sigB64 = Base64.encodeToString(signature, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING).trimEnd('=')
+            val token = "$payloadB64.$sigB64"
+            val separator = if (url.contains("?")) "&" else "?"
+            "$url${separator}token=$token"
+        } catch (e: Exception) {
+            Log.e("Anikoto", "Failed to sign CDN token: ${e.message}")
+            url
+        }
     }
 
     private fun extractSubtitleTracks(obj: JSONObject): List<Track> {
@@ -817,7 +872,8 @@ class Anikoto(
         vidHeaders: Headers,
     ): List<Video> {
         return try {
-            val request = GET(m3u8Url, vidHeaders)
+            val signedM3u8 = signCdnToken(m3u8Url)
+            val request = GET(signedM3u8, vidHeaders)
             val response = playlistClient.newCall(request).execute()
             if (!response.isSuccessful) {
                 Log.e("Anikoto", "HLS fetch failed: HTTP ${response.code}")
@@ -856,7 +912,8 @@ class Anikoto(
                     val variantUrl = if (i + 1 < lines.size) {
                         val urlLine = lines[i + 1].trim()
                         if (urlLine.isNotEmpty() && !urlLine.startsWith("#")) {
-                            resolveUrl(urlLine, m3u8Url)
+                            val resolved = resolveUrl(urlLine, signedM3u8)
+                            signCdnToken(resolved)
                         } else {
                             null
                         }
@@ -872,7 +929,7 @@ class Anikoto(
 
             // If no variants found, treat the URL as a single direct stream
             if (videos.isEmpty()) {
-                videos.add(Video(m3u8Url, "$displayName - Auto", m3u8Url, vidHeaders, subtitleTracks = subtitleList))
+                videos.add(Video(signedM3u8, "$displayName - Auto", signedM3u8, vidHeaders, subtitleTracks = subtitleList))
             }
 
             videos
@@ -1239,6 +1296,11 @@ class Anikoto(
         private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""")
 
         private val DATA_ID_REGEX = Regex("""data-id="([^"]+)"""")
+        private val EMBED_PATH_ID_REGEX = Regex("""/(?:embed|stream/[^/]+)/(\d+)""")
+        private val CDN_PATH_REGEX = Regex("""/([a-f0-9]{32})/([a-f0-9]{32})/""", RegexOption.IGNORE_CASE)
+        private const val MEGAPLAY_AES_KEY = "i?LMTAx0Q6,:}50U"
+        private const val MEGAPLAY_AES_IV = "W0;27ToaUpl_P%'c"
+        private const val MEGAPLAY_CDN_KEY = "MpCdnT0k3n!9f2K#xQ7vL5mR8wN1pY4s"
         private val IFRAME_SRC_REGEX = Regex("""<iframe[^>]+src="([^"]+)"""")
         private val M3U8_REGEX = Regex("""https?://[^\s"']+\.m3u8[^\s"']*""")
         private val SOURCE_TAG_REGEX = Regex("""<source[^>]+src="([^"]+\.m3u8[^"]*)"""")
