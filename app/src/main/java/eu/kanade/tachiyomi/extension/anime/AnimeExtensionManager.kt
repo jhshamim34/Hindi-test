@@ -112,29 +112,6 @@ class AnimeExtensionManager(
         // Add built-in sources as "installed" extensions
         val builtInSources = InbuiltAnimeSources.createSources(context)
 
-        val miruroSources = builtInSources.filter { it.name == "Miruro.tv" }
-        if (miruroSources.isNotEmpty()) {
-            installedExtensions.add(
-                AnimeExtension.Installed(
-                    name = "Miruro.tv (Built-in)",
-                    pkgName = "ani.dantotsu.miruro.inbuilt",
-                    versionName = "1.0.0",
-                    versionCode = 1L,
-                    libVersion = 1.0,
-                    lang = "en",
-                    isNsfw = false,
-                    hasReadme = false,
-                    hasChangelog = false,
-                    pkgFactory = null,
-                    sources = miruroSources,
-                    icon = null,
-                    hasUpdate = false,
-                    isObsolete = false,
-                    isUnofficial = false,
-                )
-            )
-        }
-
         val anikotoSources = builtInSources.filter { it.name == "Anikoto" }
         if (anikotoSources.isNotEmpty()) {
             installedExtensions.add(
