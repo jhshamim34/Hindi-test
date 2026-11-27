@@ -1790,15 +1790,19 @@ class ExoplayerView :
 
         val audioMediaItem = mutableListOf<MediaItem>()
         audioLanguages.clear()
+        val directAudioExts = listOf(".mp3", ".aac", ".m4a", ".ogg", ".opus", ".wav", ".flac", ".mp4", ".mkv", ".webm")
         ext.audioTracks.forEach {
             var code = LanguageMapper.getLanguageCode(it.lang)
             if (code == "all") code = "un"
             audioLanguages.add(Pair(it.lang, code))
+            val isHlsAudio =
+                it.url.contains(".m3u8", ignoreCase = true) ||
+                    (video?.format == VideoType.M3U8 && directAudioExts.none { extName -> it.url.substringBefore("?").endsWith(extName, ignoreCase = true) })
             audioMediaItem.add(
                 MediaItem
                     .Builder()
                     .setUri(it.url)
-                    .setMimeType(MimeTypes.AUDIO_UNKNOWN)
+                    .setMimeType(if (isHlsAudio) MimeTypes.APPLICATION_M3U8 else MimeTypes.AUDIO_UNKNOWN)
                     .setTag(code)
                     .build(),
             )
@@ -1806,15 +1810,13 @@ class ExoplayerView :
 
         val audioSources =
             audioMediaItem
-                .map { mediaItem ->
-                    if (mediaItem.localConfiguration
-                            ?.uri
-                            .toString()
-                            .contains(".m3u8")
+                .map { audioItem ->
+                    if (audioItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8 ||
+                        audioItem.localConfiguration?.uri.toString().contains(".m3u8", ignoreCase = true)
                     ) {
-                        HlsMediaSource.Factory(cacheFactory).createMediaSource(mediaItem)
+                        HlsMediaSource.Factory(cacheFactory).createMediaSource(audioItem)
                     } else {
-                        DefaultMediaSourceFactory(cacheFactory).createMediaSource(mediaItem)
+                        DefaultMediaSourceFactory(cacheFactory).createMediaSource(audioItem)
                     }
                 }.toTypedArray()
         val videoMediaSource =
@@ -2300,19 +2302,23 @@ class ExoplayerView :
         exoPlayer.trackSelectionParameters =
             exoPlayer.trackSelectionParameters
                 .buildUpon()
-                .setTrackTypeDisabled(TRACK_TYPE_TEXT, isDisabled)
-                .setOverrideForType(
-                    TrackSelectionOverride(trackGroup.mediaTrackGroup, index),
-                ).build()
+                .setTrackTypeDisabled(type, isDisabled)
+                .apply {
+                    if (!isDisabled) {
+                        setOverrideForType(
+                            TrackSelectionOverride(trackGroup.mediaTrackGroup, index),
+                        )
+                    }
+                }.build()
         if (type == TRACK_TYPE_TEXT) {
             setupSubFormatting(playerView)
             applySubtitleStyles(customSubtitleView)
+            playerView.subtitleView?.alpha =
+                when (isDisabled) {
+                    false -> PrefManager.getVal(PrefName.SubAlpha)
+                    true -> 0f
+                }
         }
-        playerView.subtitleView?.alpha =
-            when (isDisabled) {
-                false -> PrefManager.getVal(PrefName.SubAlpha)
-                true -> 0f
-            }
     }
 
     private val dummyTrack =
