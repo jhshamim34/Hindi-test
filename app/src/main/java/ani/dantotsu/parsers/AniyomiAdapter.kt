@@ -557,10 +557,14 @@ class VideoServerPassthrough(private val videoServer: VideoServer) : VideoExtrac
                 //}
             }
 
-            // If the format is still undetermined, log an error
+            // If the format is still undetermined, check full URL before falling back
             if (format == null) {
-                Logger.log("Unknown video format: $videoUrl")
-                format = VideoType.CONTAINER
+                format = if (videoUrl.contains(".m3u8", ignoreCase = true)) {
+                    VideoType.M3U8
+                } else {
+                    Logger.log("Unknown video format: $videoUrl")
+                    VideoType.CONTAINER
+                }
             }
         } catch (malformed: MalformedURLException) {
             if (videoUrl.startsWith("magnet:") || videoUrl.endsWith(".torrent"))
