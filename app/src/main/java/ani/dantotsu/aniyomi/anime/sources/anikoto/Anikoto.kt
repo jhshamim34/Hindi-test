@@ -862,7 +862,8 @@ class Anikoto(
 
     /**
      * Extract videos from an HLS (m3u8) playlist.
-     * Parses the master playlist and creates a Video entry for each quality variant.
+     * Parses the master playlist, including demuxed #EXT-X-MEDIA audio/subtitle tracks,
+     * and creates a Video entry for each quality variant.
      */
     private fun extractFromHls(
         m3u8Url: String,
@@ -886,12 +887,76 @@ class Anikoto(
                 return emptyList()
             }
 
-            val videos = mutableListOf<Video>()
             val lines = body.lines()
+            val hlsAudioEntries = mutableListOf<HlsAudioEntry>()
+            val mergedSubtitles = subtitleList.toMutableList()
+            val seenSubUrls = subtitleList.map { it.url }.toMutableSet()
+
+            for (rawLine in lines) {
+                val line = rawLine.trim()
+                if (line.startsWith("#EXT-X-MEDIA:")) {
+                    val attrs = parseHlsAttributes(line.removePrefix("#EXT-X-MEDIA:"))
+                    val type = attrs["TYPE"]?.uppercase(Locale.ENGLISH).orEmpty()
+                    val uri = attrs["URI"]?.takeIf { it.isNotEmpty() } ?: continue
+                    val resolvedUri = signCdnToken(resolveUrl(uri, signedM3u8))
+                    val name = attrs["NAME"].orEmpty()
+                    val language = attrs["LANGUAGE"].orEmpty()
+                    val label = name.ifBlank { language }.ifBlank { "Audio" }
+
+                    when (type) {
+                        "AUDIO" -> {
+                            hlsAudioEntries.add(
+                                HlsAudioEntry(
+                                    groupId = attrs["GROUP-ID"].orEmpty(),
+                                    language = language,
+                                    name = name,
+                                    isDefault = attrs["DEFAULT"].equals("YES", ignoreCase = true),
+                                    isAutoSelect = attrs["AUTOSELECT"].equals("YES", ignoreCase = true),
+                                    track = Track(resolvedUri, label),
+                                ),
+                            )
+                        }
+                        "SUBTITLES" -> {
+                            if (seenSubUrls.add(resolvedUri)) {
+                                mergedSubtitles.add(Track(resolvedUri, label))
+                            }
+                        }
+                    }
+                }
+            }
+
+            val isDubStream = displayName.contains("Dub", ignoreCase = true)
+
+            fun orderAudioTracks(groupId: String?): List<Track> {
+                if (hlsAudioEntries.isEmpty()) return emptyList()
+                val candidates = if (!groupId.isNullOrEmpty()) {
+                    hlsAudioEntries.filter { it.groupId == groupId }.ifEmpty { hlsAudioEntries }
+                } else {
+                    hlsAudioEntries
+                }
+                return candidates.sortedByDescending { entry ->
+                    val isEnglish = entry.language.equals("en", ignoreCase = true) ||
+                        entry.language.startsWith("en-", ignoreCase = true) ||
+                        entry.name.contains("English", ignoreCase = true)
+                    val isJapanese = entry.language.equals("ja", ignoreCase = true) ||
+                        entry.language.equals("jpn", ignoreCase = true) ||
+                        entry.name.contains("Japanese", ignoreCase = true)
+                    when {
+                        isDubStream && isEnglish -> 4
+                        !isDubStream && isJapanese -> 4
+                        entry.isDefault -> 3
+                        entry.isAutoSelect -> 2
+                        else -> 0
+                    }
+                }.map { it.track }.distinctBy { it.url }
+            }
+
+            val videos = mutableListOf<Video>()
             var i = 0
             while (i < lines.size) {
-                val line = lines[i]
+                val line = lines[i].trim()
                 if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                    val attrs = parseHlsAttributes(line.removePrefix("#EXT-X-STREAM-INF:"))
                     val bandwidthMatch = BANDWIDTH_REGEX.find(line)
                     val resolutionMatch = RESOLUTION_REGEX.find(line)
                     val qualityName = if (resolutionMatch != null) {
@@ -906,22 +971,38 @@ class Anikoto(
                             else -> "360p"
                         }
                     } else {
-                        "Auto"
+                        attrs["NAME"]?.takeIf { it.isNotEmpty() } ?: "Auto"
                     }
 
-                    val variantUrl = if (i + 1 < lines.size) {
-                        val urlLine = lines[i + 1].trim()
-                        if (urlLine.isNotEmpty() && !urlLine.startsWith("#")) {
-                            val resolved = resolveUrl(urlLine, signedM3u8)
-                            signCdnToken(resolved)
-                        } else {
-                            null
+                    var variantUrl: String? = null
+                    var j = i + 1
+                    while (j < lines.size) {
+                        val nextLine = lines[j].trim()
+                        if (nextLine.isEmpty()) {
+                            j++
+                            continue
                         }
-                    } else null
+                        if (nextLine.startsWith("#")) {
+                            break
+                        }
+                        val resolved = resolveUrl(nextLine, signedM3u8)
+                        variantUrl = signCdnToken(resolved)
+                        break
+                    }
 
                     if (variantUrl != null) {
                         val quality = "$displayName - $qualityName"
-                        videos.add(Video(variantUrl, quality, variantUrl, vidHeaders, subtitleTracks = subtitleList))
+                        val variantAudioTracks = orderAudioTracks(attrs["AUDIO"])
+                        videos.add(
+                            Video(
+                                url = variantUrl,
+                                quality = quality,
+                                videoUrl = variantUrl,
+                                headers = vidHeaders,
+                                subtitleTracks = mergedSubtitles,
+                                audioTracks = variantAudioTracks,
+                            ),
+                        )
                     }
                 }
                 i++
@@ -929,7 +1010,16 @@ class Anikoto(
 
             // If no variants found, treat the URL as a single direct stream
             if (videos.isEmpty()) {
-                videos.add(Video(signedM3u8, "$displayName - Auto", signedM3u8, vidHeaders, subtitleTracks = subtitleList))
+                videos.add(
+                    Video(
+                        url = signedM3u8,
+                        quality = "$displayName - Auto",
+                        videoUrl = signedM3u8,
+                        headers = vidHeaders,
+                        subtitleTracks = mergedSubtitles,
+                        audioTracks = orderAudioTracks(null),
+                    ),
+                )
             }
 
             videos
@@ -937,6 +1027,25 @@ class Anikoto(
             Log.e("Anikoto", "HLS extraction failed: ${e.message}")
             emptyList()
         }
+    }
+
+    private data class HlsAudioEntry(
+        val groupId: String,
+        val language: String,
+        val name: String,
+        val isDefault: Boolean,
+        val isAutoSelect: Boolean,
+        val track: Track,
+    )
+
+    private fun parseHlsAttributes(attrString: String): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        for (match in HLS_ATTR_REGEX.findAll(attrString)) {
+            val key = match.groupValues[1].uppercase(Locale.ENGLISH)
+            val value = match.groupValues[3].ifEmpty { match.groupValues[4] }
+            result[key] = value
+        }
+        return result
     }
 
     // ============================ Video Sort ==============================
@@ -1294,6 +1403,7 @@ class Anikoto(
 
         private val BANDWIDTH_REGEX = Regex("""BANDWIDTH=(\d+)""")
         private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""")
+        private val HLS_ATTR_REGEX = Regex("""([A-Z0-9-]+)=("([^"]*)"|([^,]*))""")
 
         private val DATA_ID_REGEX = Regex("""data-id="([^"]+)"""")
         private val EMBED_PATH_ID_REGEX = Regex("""/(?:embed|stream/[^/]+)/(\d+)""")
