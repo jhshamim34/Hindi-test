@@ -68,6 +68,11 @@ abstract class BaseParser {
                 ext.sourceLanguage = it
             }
         }
+        (this as? DynamicAnimeParser)?.let { ext ->
+            mediaObj.selected?.langIndex?.let {
+                ext.sourceLanguage = it
+            }
+        }
         var response: ShowResponse? = loadSavedShowResponse(mediaObj.id)
         if (response != null && this !is OfflineMangaParser && this !is OfflineAnimeParser) {
             saveShowResponse(mediaObj.id, response, true)
