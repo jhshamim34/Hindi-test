@@ -49,6 +49,7 @@ import ani.dantotsu.notifications.subscription.SubscriptionHelper.Companion.save
 import ani.dantotsu.others.LanguageMapper
 import ani.dantotsu.parsers.AnimeParser
 import ani.dantotsu.parsers.AnimeSources
+import ani.dantotsu.parsers.DynamicAnimeParser
 import ani.dantotsu.parsers.HAnimeSources
 import ani.dantotsu.setNavigationTheme
 import ani.dantotsu.settings.extensionprefs.AnimeSourcePreferencesFragment
@@ -66,9 +67,9 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import tachiyomi.core.util.lang.launchIO
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -189,11 +190,20 @@ class AnimeWatchFragment : Fragment() {
 
                 if (!loaded) {
                     model.watchSources = if (media.isAdult) HAnimeSources else AnimeSources
+                    val watchSources = model.watchSources!!
+                    val wasSourcesEmpty = watchSources.list.isEmpty()
+
+                    if (watchSources.list.isNotEmpty() &&
+                        media.selected!!.sourceIndex !in watchSources.list.indices
+                    ) {
+                        media.selected!!.sourceIndex = 0
+                        model.saveSelected(media.id, media.selected!!)
+                    }
 
                     val offlineMode =
-                        model.watchSources!!.isDownloadedSource(media.selected!!.sourceIndex)
+                        watchSources.isDownloadedSource(media.selected!!.sourceIndex)
 
-                    headerAdapter = AnimeWatchAdapter(it, this, model.watchSources!!)
+                    headerAdapter = AnimeWatchAdapter(it, this, watchSources)
                     episodeAdapter =
                         EpisodeAdapter(
                             style ?: PrefManager.getVal(PrefName.AnimeDefaultView),
@@ -205,19 +215,49 @@ class AnimeWatchFragment : Fragment() {
                     binding.mediaSourceRecycler.adapter =
                         ConcatAdapter(headerAdapter, episodeAdapter)
 
+                    val appContext = requireContext().applicationContext
                     lifecycleScope.launch(Dispatchers.IO) {
-                        val offline =
-                            !isOnline(binding.root.context) || PrefManager.getVal(PrefName.OfflineMode)
-                        if (offline) {
-                            media.selected!!.sourceIndex = model.watchSources!!.list.lastIndex
-                        } else {
-                            val kitsuEpisodes = async { model.loadKitsuEpisodes(media) }
-                            val anifyEpisodes = async { model.loadAnifyEpisodes(media.id) }
-                            val fillerEpisodes = async { model.loadFillerEpisodes(media) }
-
-                            awaitAll(kitsuEpisodes, anifyEpisodes, fillerEpisodes)
+                        var waitMs = 0
+                        while (!AnimeSources.isInitialized && waitMs < 10_000) {
+                            delay(50)
+                            waitMs += 50
                         }
-                        model.loadEpisodes(media, media.selected!!.sourceIndex)
+
+                        val offline =
+                            !isOnline(appContext) || PrefManager.getVal(PrefName.OfflineMode)
+                        if (offline) {
+                            if (watchSources.list.isNotEmpty()) {
+                                media.selected!!.sourceIndex = watchSources.list.lastIndex
+                            }
+                        } else {
+                            if (watchSources.list.isNotEmpty() &&
+                                media.selected!!.sourceIndex !in watchSources.list.indices
+                            ) {
+                                media.selected!!.sourceIndex = 0
+                                model.saveSelected(media.id, media.selected!!)
+                            }
+                            launch { model.loadKitsuEpisodes(media) }
+                            launch { model.loadAnifyEpisodes(media.id) }
+                            launch { model.loadFillerEpisodes(media) }
+                        }
+
+                        if (wasSourcesEmpty && watchSources.list.isNotEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                if (_binding != null) {
+                                    headerAdapter.notifyDataSetChanged()
+                                }
+                            }
+                        }
+
+                        if (watchSources.list.isNotEmpty()) {
+                            val selectedIndex = media.selected!!.sourceIndex
+                            watchSources[selectedIndex].let { parser ->
+                                parser.selectDub = media.selected!!.preferDub
+                                (parser as? DynamicAnimeParser)?.sourceLanguage =
+                                    media.selected!!.langIndex
+                            }
+                            model.loadEpisodes(media, selectedIndex)
+                        }
                     }
                     loaded = true
                 } else {
@@ -227,46 +267,13 @@ class AnimeWatchFragment : Fragment() {
         }
         model.getEpisodes().observe(viewLifecycleOwner) { loadedEpisodes ->
             if (loadedEpisodes != null) {
-                val episodes = loadedEpisodes[media.selected!!.sourceIndex]
+                val sourceIndex = media.selected!!.sourceIndex.let { idx ->
+                    val list = model.watchSources?.list
+                    if (list != null && list.isNotEmpty() && idx !in list.indices) 0 else idx
+                }
+                val episodes = loadedEpisodes[sourceIndex]
                 if (episodes != null) {
-                    episodes.forEach { (i, episode) ->
-                        if (media.anime?.anifyEpisodes != null) {
-                            if (media.anime!!.anifyEpisodes!!.containsKey(i)) {
-                                episode.desc =
-                                    media.anime!!.anifyEpisodes!![i]?.desc ?: episode.desc
-                                episode.title = if (MediaNameAdapter.removeEpisodeNumberCompletely(
-                                        episode.title ?: ""
-                                    ).isBlank()
-                                ) media.anime!!.anifyEpisodes!![i]?.title
-                                    ?: episode.title else episode.title
-                                    ?: media.anime!!.anifyEpisodes!![i]?.title ?: episode.title
-                                episode.thumb =
-                                    media.anime!!.anifyEpisodes!![i]?.thumb ?: episode.thumb
-
-                            }
-                        }
-                        if (media.anime?.fillerEpisodes != null) {
-                            if (media.anime!!.fillerEpisodes!!.containsKey(i)) {
-                                episode.title =
-                                    episode.title ?: media.anime!!.fillerEpisodes!![i]?.title
-                                episode.filler = media.anime!!.fillerEpisodes!![i]?.filler ?: false
-                            }
-                        }
-                        if (media.anime?.kitsuEpisodes != null) {
-                            if (media.anime!!.kitsuEpisodes!!.containsKey(i)) {
-                                episode.desc =
-                                    media.anime!!.kitsuEpisodes!![i]?.desc ?: episode.desc
-                                episode.title = if (MediaNameAdapter.removeEpisodeNumberCompletely(
-                                        episode.title ?: ""
-                                    ).isBlank()
-                                ) media.anime!!.kitsuEpisodes!![i]?.title
-                                    ?: episode.title else episode.title
-                                    ?: media.anime!!.kitsuEpisodes!![i]?.title ?: episode.title
-                                episode.thumb =
-                                    media.anime!!.kitsuEpisodes!![i]?.thumb ?: episode.thumb
-                            }
-                        }
-                    }
+                    applyEpisodeMetadata(episodes)
                     media.anime?.episodes = episodes
 
                     // CHIP GROUP
@@ -302,17 +309,78 @@ class AnimeWatchFragment : Fragment() {
         }
 
         model.getKitsuEpisodes().observe(viewLifecycleOwner) { i ->
-            if (i != null)
+            if (i != null) {
                 media.anime?.kitsuEpisodes = i
+                if (i.isNotEmpty()) {
+                    media.anime?.episodes?.let { episodes ->
+                        applyEpisodeMetadata(episodes)
+                        reload()
+                    }
+                }
+            }
         }
 
         model.getFillerEpisodes().observe(viewLifecycleOwner) { i ->
-            if (i != null)
+            if (i != null) {
                 media.anime?.fillerEpisodes = i
+                if (i.isNotEmpty()) {
+                    media.anime?.episodes?.let { episodes ->
+                        applyEpisodeMetadata(episodes)
+                        reload()
+                    }
+                }
+            }
         }
         model.getAnifyEpisodes().observe(viewLifecycleOwner) { i ->
-            if (i != null)
+            if (i != null) {
                 media.anime?.anifyEpisodes = i
+                if (i.isNotEmpty()) {
+                    media.anime?.episodes?.let { episodes ->
+                        applyEpisodeMetadata(episodes)
+                        reload()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyEpisodeMetadata(episodes: MutableMap<String, Episode>) {
+        episodes.forEach { (i, episode) ->
+            if (media.anime?.anifyEpisodes != null) {
+                if (media.anime!!.anifyEpisodes!!.containsKey(i)) {
+                    episode.desc =
+                        media.anime!!.anifyEpisodes!![i]?.desc ?: episode.desc
+                    episode.title = if (MediaNameAdapter.removeEpisodeNumberCompletely(
+                            episode.title ?: ""
+                        ).isBlank()
+                    ) media.anime!!.anifyEpisodes!![i]?.title
+                        ?: episode.title else episode.title
+                        ?: media.anime!!.anifyEpisodes!![i]?.title ?: episode.title
+                    episode.thumb =
+                        media.anime!!.anifyEpisodes!![i]?.thumb ?: episode.thumb
+                }
+            }
+            if (media.anime?.fillerEpisodes != null) {
+                if (media.anime!!.fillerEpisodes!!.containsKey(i)) {
+                    episode.title =
+                        episode.title ?: media.anime!!.fillerEpisodes!![i]?.title
+                    episode.filler = media.anime!!.fillerEpisodes!![i]?.filler ?: false
+                }
+            }
+            if (media.anime?.kitsuEpisodes != null) {
+                if (media.anime!!.kitsuEpisodes!!.containsKey(i)) {
+                    episode.desc =
+                        media.anime!!.kitsuEpisodes!![i]?.desc ?: episode.desc
+                    episode.title = if (MediaNameAdapter.removeEpisodeNumberCompletely(
+                            episode.title ?: ""
+                        ).isBlank()
+                    ) media.anime!!.kitsuEpisodes!![i]?.title
+                        ?: episode.title else episode.title
+                        ?: media.anime!!.kitsuEpisodes!![i]?.title ?: episode.title
+                    episode.thumb =
+                        media.anime!!.kitsuEpisodes!![i]?.thumb ?: episode.thumb
+                }
+            }
         }
     }
 
