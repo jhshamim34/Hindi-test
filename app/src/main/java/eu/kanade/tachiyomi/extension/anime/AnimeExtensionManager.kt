@@ -135,6 +135,29 @@ class AnimeExtensionManager(
             )
         }
 
+        val animeSaltSources = builtInSources.filter { it.name == "AnimeSalt" }
+        if (animeSaltSources.isNotEmpty()) {
+            installedExtensions.add(
+                AnimeExtension.Installed(
+                    name = "AnimeSalt (Built-in)",
+                    pkgName = "ani.dantotsu.animesalt.inbuilt",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    libVersion = 1.0,
+                    lang = "en",
+                    isNsfw = false,
+                    hasReadme = false,
+                    hasChangelog = false,
+                    pkgFactory = null,
+                    sources = animeSaltSources,
+                    icon = null,
+                    hasUpdate = false,
+                    isObsolete = false,
+                    isUnofficial = false,
+                )
+            )
+        }
+
         _installedAnimeExtensionsFlow.value = installedExtensions
 
         _untrustedAnimeExtensionsFlow.value = animeextensions
