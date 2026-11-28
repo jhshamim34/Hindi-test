@@ -559,7 +559,7 @@ class VideoServerPassthrough(private val videoServer: VideoServer) : VideoExtrac
 
             // If the format is still undetermined, check full URL before falling back
             if (format == null) {
-                format = if (videoUrl.contains(".m3u8", ignoreCase = true)) {
+                format = if (videoUrl.contains(".m3u8", ignoreCase = true) || videoUrl.contains("/hls/", ignoreCase = true)) {
                     VideoType.M3U8
                 } else {
                     Logger.log("Unknown video format: $videoUrl")
