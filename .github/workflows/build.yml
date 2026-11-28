@@ -1,4 +1,4 @@
-name: Build Signed APK
+name: Build APK
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -21,29 +21,19 @@ jobs:
           distribution: 'temurin'
 
       - name: Accept Android SDK Licenses
-        run: |
-          yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses || true
+        run: yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses || true
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Decode Keystore
-        run: echo "${{ secrets.KEYSTORE_FILE }}" | base64 -d > $GITHUB_WORKSPACE/release.keystore
+      - name: Build APK
+        run: ./gradlew assembleGoogleRelease
 
-      - name: Build Signed APK
-        run: |
-          ./gradlew --version
-          ./gradlew assembleGoogleRelease \
-            -Pandroid.injected.signing.store.file=$GITHUB_WORKSPACE/release.keystore \
-            -Pandroid.injected.signing.store.password=${{ secrets.KEYSTORE_PASSWORD }} \
-            -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
-            -Pandroid.injected.signing.key.password=${{ secrets.KEY_ALIAS_PASSWORD }}
-
-      - name: Upload Signed APK
+      - name: Upload APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: signed-apk
+          name: apk
           path: app/build/outputs/apk/google/release/*-universal-*.apk
           retention-days: 30
           if-no-files-found: error
